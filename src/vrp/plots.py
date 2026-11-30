@@ -51,6 +51,7 @@ STYLE = {
     "font.size": 10,
     "lines.linewidth": 1.6,
     "svg.fonttype": "none",
+    "svg.hashsalt": "vrp",  # deterministic SVG element ids, so rebuilds do not churn git diffs
 }
 
 
@@ -69,6 +70,7 @@ def save(fig: plt.Figure, name: str, cfg: Config) -> list[Path]:
     out_dir = cfg.path("figures")
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
+    name += cfg["plots"].get("name_suffix", "")  # headline sub-sample figures get a suffix
     for ext in cfg["plots"]["formats"]:
         p = out_dir / f"{name}.{ext}"
         fig.savefig(
@@ -78,9 +80,63 @@ def save(fig: plt.Figure, name: str, cfg: Config) -> list[Path]:
             metadata={"Date": None} if ext == "svg" else None,
         )
         paths.append(p)
+    if name in cfg["plots"].get("deck", {}).get("figures", []):
+        paths.append(_save_deck_version(fig, name, cfg))
     plt.close(fig)
     log.info("plots: wrote %s", ", ".join(p.name for p in paths))
     return paths
+
+
+def _save_deck_version(fig: plt.Figure, name: str, cfg: Config) -> Path:
+    """Slide copy of a saved figure: no suptitle or footnotes, smaller canvas → larger text.
+
+    The slide carries the title and the data source, so both are removed here; panel titles,
+    legends and axis labels stay. PNG only, under ``outputs/figures/<deck.subdir>/``.
+    """
+    d = cfg["plots"]["deck"]
+    if fig._suptitle is not None:  # noqa: SLF001 (matplotlib has no public remover)
+        fig._suptitle.remove()  # noqa: SLF001
+        fig._suptitle = None  # noqa: SLF001
+    for t in list(fig.texts):  # footnotes are figure-level texts
+        t.remove()
+    if len(fig.axes) == 1:  # a single chart's own title repeats the slide title
+        fig.axes[0].set_title("")
+    w, h = fig.get_size_inches()
+    fig.set_size_inches(w * d["shrink"], h * d["shrink"])
+    fig.tight_layout()
+    out_dir = cfg.path("figures") / d["subdir"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    p = out_dir / f"{name}.png"
+    fig.savefig(p, dpi=d["dpi"], bbox_inches="tight")
+    return p
+
+
+def span_label(cfg: Config) -> str:
+    """Years of the sample being plotted, e.g. '1990–2025' or '2003–2025' (headline)."""
+    d = cfg["dates"]
+    return cfg["plots"].get("sample_label") or (
+        f"{d['sample_start_month'][:4]}–{d['sample_end_month'][:4]}"
+    )
+
+
+def mark_live_vix(ax: plt.Axes, cfg: Config) -> None:
+    """Mark the start of the live VIX (earlier values are back-calculated), if on the axis."""
+    d = pd.Timestamp(cfg["dates"]["vix_new_methodology_date"])
+    lo, hi = (mdates.num2date(v).replace(tzinfo=None) for v in ax.get_xlim())
+    first = mdates.num2date(ax.dataLim.x0).replace(tzinfo=None)
+    if not first < d < hi:  # no plotted data before the live VIX (e.g. post-2003 figures)
+        return
+    ax.axvspan(lo, d, color=COLORS["recession"], alpha=0.12, lw=0, zorder=0)
+    ax.axvline(d, color=COLORS["ink2"], lw=1, ls="--", zorder=1)
+    ax.annotate(
+        "← VIX back-calculated | live VIX →",
+        (d, 0.03),
+        xycoords=("data", "axes fraction"),
+        ha="center",
+        fontsize=8,
+        color=COLORS["ink2"],
+        bbox={"fc": "white", "ec": "none", "alpha": 0.85, "pad": 1.5},
+    )
 
 
 def shade_events(
@@ -92,8 +148,12 @@ def shade_events(
     setting y-limits with headroom so labels sit above the data.
     """
     trans = ax.get_xaxis_transform()
+    xlim = ax.get_xlim()
+    lo, hi = (mdates.num2date(v).replace(tzinfo=None) for v in xlim)
     for ev in events[events["event_id"].isin(list(labels))].itertuples(index=False):
         s, e = ev.start_date, ev.end_date
+        if e < lo or s > hi:  # outside the plotted sample (e.g. the post-2003 figures)
+            continue
         if (e - s).days < 20:  # make very short windows visible
             mid = s + (e - s) / 2
             s, e = mid - pd.Timedelta(days=12), mid + pd.Timedelta(days=12)
@@ -109,6 +169,7 @@ def shade_events(
             fontsize=7.5,
             color=COLORS["ink2"],
         )
+    ax.set_xlim(xlim)
 
 
 def headroom(ax: plt.Axes, top: float, factor: float, log_scale: bool = False) -> None:
@@ -190,6 +251,7 @@ def fig_vix_vs_rv(monthly: pd.DataFrame, events: pd.DataFrame, cfg: Config) -> l
     shade_events(ax, events, cfg["plots"]["shade_events"])
     ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, fontsize=9)
     _date_axis(ax)
+    mark_live_vix(ax, cfg)
     footnote(
         fig,
         cfg["plots"]["source_note"] + ". Realised vol = 100·√[(252/21)·Σ r²], "
@@ -358,10 +420,11 @@ def _forest(ax: plt.Axes, labels: list[str], est, lo, hi, null: float = 0.0) -> 
 def fig_test1_mean(tables: pd.DataFrame, cfg: Config) -> list[Path]:
     """07: Test 1, mean (three SE methods), median and trimmed mean, with 95% CIs."""
     t = tables[tables["test"] == "1_mean"].dropna(subset=["ci_low"])
+    n_months = int(t["n"].max())
     measures = [
-        ("payoff_scaled", "Scaled payoff (fraction of IV)"),
-        ("payoff_var", "Raw payoff (annualised variance)"),
-        ("vol_spread_pts", "Vol spread (VIX − realised vol, pts)"),
+        ("payoff_scaled", "Scaled payoff (share of IV)"),
+        ("payoff_var", "Raw payoff (ann. variance)"),
+        ("vol_spread_pts", "VIX − realised vol (pts)"),
     ]
     fig, axes = plt.subplots(1, 3, figsize=(14, 4.8), sharey=True)
     for ax, (m, title) in zip(axes, measures, strict=True):
@@ -385,7 +448,7 @@ def fig_test1_mean(tables: pd.DataFrame, cfg: Config) -> list[Path]:
     s = cfg["stats"]
     footnote(
         fig,
-        cfg["plots"]["source_note"] + f". {SIGN_FOOT} Monthly 1990–2025 (n = 432). "
+        cfg["plots"]["source_note"] + f". {SIGN_FOOT} Monthly {span_label(cfg)} (n = {n_months}). "
         f"Newey–West {s['nw_lags_monthly']} lags; circular block bootstrap "
         f"({s['bootstrap']['block_length']}-month blocks, {s['bootstrap']['n_resamples']:,} "
         "resamples). Blue = 95% CI excludes 0.",
@@ -467,7 +530,11 @@ def fig_test2_distribution(monthly: pd.DataFrame, tables: pd.DataFrame, cfg: Con
         fontsize=13,
     )
     fig.tight_layout()
-    footnote(fig, cfg["plots"]["source_note"] + f". {SIGN_FOOT} Monthly 1990–2025, n = 432.")
+    footnote(
+        fig,
+        cfg["plots"]["source_note"]
+        + f". {SIGN_FOOT} Monthly {span_label(cfg)}, n = {len(monthly)}.",
+    )
     return save(fig, "08_test2_distribution", cfg)
 
 
@@ -626,8 +693,9 @@ def fig_test4_mz(monthly: pd.DataFrame, mz: dict, tables: pd.DataFrame, cfg: Con
     fig.tight_layout()
     footnote(
         fig,
-        cfg["plots"]["source_note"] + ". Mincer–Zarnowitz regressions, monthly 1990–2025 "
-        f"(n = 432); Newey–West {cfg['stats']['nw_lags_monthly']} lags; brackets = 95% CIs. "
+        cfg["plots"]["source_note"] + f". Mincer–Zarnowitz regressions, monthly {span_label(cfg)} "
+        f"(n = {len(monthly)}); Newey–West {cfg['stats']['nw_lags_monthly']} lags; "
+        "brackets = 95% CIs. "
         "The only regressor is the VIX at the close of t.",
     )
     return save(fig, "10_test4_mincer_zarnowitz", cfg)
@@ -685,5 +753,430 @@ def make_stats_figures(monthly: pd.DataFrame, res: object, cfg: Config) -> list[
     paths += fig_test2_distribution(monthly, t, cfg)
     paths += fig_test3_selloff(monthly, res.deciles["payoff_scaled"], t, cfg)  # type: ignore
     paths += fig_test4_mz(monthly, res.mz_line, t, cfg)  # type: ignore[attr-defined]
-    paths += fig_test5_robustness(t, cfg)
+    if (t["test"] == "5_robustness").any():  # not run on the headline sub-sample
+        paths += fig_test5_robustness(t, cfg)
+    return paths
+
+
+# ====================================================================== research figures
+def _foot_wrapped(fig: plt.Figure, text: str) -> None:
+    """Footnote wrapped to the figure width, so long notes do not widen the saved image."""
+    import textwrap
+
+    width = int(fig.get_figwidth() * 15)
+    footnote(fig, "\n".join(textwrap.wrap(text, width)))
+
+
+def _get(tables: pd.DataFrame, test: str, measure: str, stat: str, sample: str = "") -> pd.Series:
+    m = (tables["test"] == test) & (tables["measure"] == measure) & (tables["statistic"] == stat)
+    if sample:
+        m &= tables["sample"] == sample
+    return tables[m].iloc[0]
+
+
+def fig_rv_dynamics(res: object, events: pd.DataFrame, cfg: Config) -> list[Path]:
+    """12: calendar-month realised vol with its fitted trend; autocorrelation of log RV."""
+    rvm = res.rv_monthly  # type: ignore[attr-defined]
+    t = res.tables  # type: ignore[attr-defined]
+    fig, (ax, ax2) = plt.subplots(1, 2, figsize=(14, 5.2), gridspec_kw={"width_ratios": [2.2, 1]})
+    vol = rvm["rv_cal_ann_vol_pct"]
+    ax.plot(vol.index, vol, color=COLORS["realised"], lw=1.1, label="Realised vol, calendar month")
+    tr = _get(t, "R_dynamics", "log_rv_cal", "trend_slope_per_year")
+    yrs = np.asarray((vol.index - vol.index[0]).days / 365.25)
+    lv = np.log(rvm["rv_cal_ann_var"].to_numpy(float))
+    icpt = float(lv.mean() - tr["estimate"] * yrs.mean())
+    ax.plot(
+        vol.index,
+        100 * np.sqrt(np.exp(icpt + tr["estimate"] * yrs)),
+        color=COLORS["ink"],
+        ls="--",
+        lw=1.2,
+        label=f"Fitted log-linear trend (p = {tr['p_value']:.2f})",
+    )
+    ax.set_yscale("log")
+    ax.yaxis.set_major_locator(FixedLocator([5, 10, 20, 40, 80]))
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    headroom(ax, float(vol.max()), cfg["plots"]["headroom"], log_scale=True)
+    shade_events(ax, events, cfg["plots"]["shade_events"])
+    ax.set_ylabel("Annualised realised volatility (%, log scale)")
+    ax.set_xlabel("Calendar month")
+    ax.set_title("Realised volatility spikes and fades; no long-run trend in the fit", fontsize=11)
+    ax.legend(loc="lower left", fontsize=8.5)
+    _date_axis(ax)
+
+    n = len(lv)
+    lags = np.arange(1, 25)
+    acf = [float(pd.Series(lv).autocorr(k)) for k in lags]
+    ax2.set_axisbelow(True)
+    ax2.bar(lags, acf, color=COLORS["implied"], width=0.7)
+    band = 1.96 / np.sqrt(n)
+    ax2.axhspan(-band, band, color=COLORS["grid"], alpha=0.8, zorder=0)
+    ar = _get(t, "R_dynamics", "log_rv_cal", "ar1_rho")
+    hl = _get(t, "R_dynamics", "log_rv_cal", "half_life_months")
+    ax2.text(
+        0.97,
+        0.95,
+        f"AR(1) ρ = {ar['estimate']:.2f} [{ar['ci_low']:.2f}, {ar['ci_high']:.2f}]\n"
+        f"half-life ≈ {hl['estimate']:.1f} months",
+        transform=ax2.transAxes,
+        ha="right",
+        va="top",
+        fontsize=9,
+    )
+    ax2.set_xlabel("Lag (months)")
+    ax2.set_ylabel("Autocorrelation of log realised variance")
+    ax2.set_title("Vol clusters, but the memory is short", fontsize=11)
+    ax2.set_ylim(-0.1, 1)
+    fig.suptitle(f"Realised-volatility dynamics, {span_label(cfg)}", fontweight="bold", fontsize=13)
+    fig.tight_layout()
+    _foot_wrapped(
+        fig,
+        cfg["plots"]["source_note"] + ". Calendar-month realised variance = (252/n)·Σ r² over "
+        "the month's trading days. Trend: OLS of log RV on time, Newey–West "
+        f"{cfg['research']['trend_nw_lags']} lags. Grey band: ±1.96/√n.",
+    )
+    return save(fig, "12_rv_dynamics", cfg)
+
+
+def fig_rv_by_year(res: object, cfg: Config, n_highlight: int = 5) -> list[Path]:
+    """13: realised vol and vol-of-vol by calendar year; most irregular years highlighted."""
+    yr = res.rv_year  # type: ignore[attr-defined]
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(12, 6.6), sharex=True)
+    top = yr["rank_irregular"] <= n_highlight
+    ax.set_axisbelow(True)
+    ax2.set_axisbelow(True)
+    ax.bar(yr.index, yr["rv_ann_vol_pct"], color=COLORS["realised"], width=0.75)
+    ax.set_ylabel("Realised vol (%)")
+    ax.set_title("Annual realised volatility of the S&P 500", fontsize=11)
+    ax2.bar(
+        yr.index,
+        yr["vol_of_vol_log"],
+        color=np.where(top, COLORS["loss"], COLORS["ink2"]),
+        width=0.75,
+    )
+    for y, v in yr.loc[top, "vol_of_vol_log"].items():
+        ax2.text(y, v, f"{y}", ha="center", va="bottom", fontsize=8, color=COLORS["loss"])
+    ax2.set_ylabel("Vol-of-vol (std of monthly log RV)")
+    ax2.set_xlabel("Calendar year")
+    ax2.set_title(
+        f"How irregular each year was (red: the {n_highlight} most irregular)", fontsize=11
+    )
+    ax2.set_ylim(0, float(yr["vol_of_vol_log"].max()) * 1.15)
+    fig.suptitle("Which years were most irregular?", fontweight="bold", fontsize=13)
+    fig.tight_layout()
+    _foot_wrapped(
+        fig,
+        cfg["plots"]["source_note"] + ". Annual vol from all daily log returns in the year; "
+        "vol-of-vol = standard deviation of the 12 calendar-month log realised variances.",
+    )
+    return save(fig, "13_rv_by_year", cfg)
+
+
+def fig_conditional_premium(res: object, cfg: Config) -> list[Path]:
+    """14: mean scaled payoff (Newey–West 95% CI) by VIX level and by VIX − past RV at t."""
+    t = res.tables  # type: ignore[attr-defined]
+    c = t[(t["test"] == "R_conditional") & (t["measure"] == "payoff_scaled")]
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.0), sharey=True)
+    panels = [
+        ("VIX", "VIX level at the close of t"),
+        ("gap", "VIX − past 21-day realised vol at t (vol pts)"),
+    ]
+    for ax, (key, xlabel) in zip(axes, panels, strict=True):
+        means = c[(c["statistic"] == "mean") & c["sample"].str.contains(key, regex=False)]
+        means = means[~means["sample"].str.contains("minus")]
+        wins = c[c["statistic"] == "win_rate"].set_index("sample")["estimate"]
+        x = np.arange(len(means))
+        cols = [
+            _sig_color(lo, hi, 0.0)
+            for lo, hi in zip(means["ci_low"], means["ci_high"], strict=True)
+        ]
+        ax.set_axisbelow(True)
+        ax.bar(x, means["estimate"], color=cols, width=0.6, alpha=0.85)
+        ax.errorbar(
+            x,
+            means["estimate"],
+            yerr=[means["estimate"] - means["ci_low"], means["ci_high"] - means["estimate"]],
+            fmt="none",
+            ecolor=COLORS["ink"],
+            capsize=5,
+            lw=1.2,
+        )
+        for xi, r in zip(x, means.itertuples(), strict=True):
+            ax.text(
+                xi,
+                -0.06,
+                f"n = {int(r.n)}\nwins {100 * wins[r.sample]:.0f}%",
+                ha="center",
+                va="top",
+                fontsize=8.5,
+                color=COLORS["ink2"],
+            )
+        ax.set_xticks(x)
+        ax.set_xticklabels(means["sample"])
+        ax.axhline(0, color=COLORS["ink2"], lw=0.9)
+        d = c[(c["statistic"] == "diff_mean_high_minus_low") & c["sample"].str.contains(key)]
+        d = d.iloc[0]
+        ax.set_title(
+            f"High − low: {100 * d['estimate']:+.1f}% [{100 * d['ci_low']:+.1f}, "
+            f"{100 * d['ci_high']:+.1f}], bootstrap p = {d['p_value']:.2f}",
+            fontsize=10,
+        )
+        ax.set_xlabel(xlabel)
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:.0f}%"))
+    axes[0].set_ylabel("Mean scaled seller payoff (% of implied variance)")
+    axes[0].set_ylim(-0.25, None)
+    fig.suptitle(
+        "When is the VIX most pessimistic? Seller payoff by conditions known at t",
+        fontweight="bold",
+        fontsize=13,
+    )
+    fig.tight_layout()
+    _foot_wrapped(
+        fig,
+        cfg["plots"]["source_note"] + f". {SIGN_FOOT} Monthly {span_label(cfg)}. Bars: mean with "
+        f"Newey–West 95% CI (blue = excludes 0). Fixed thresholds from config. In-sample "
+        "description, not a trading rule.",
+    )
+    return save(fig, "14_conditional_premium", cfg)
+
+
+def fig_rolling_premium(
+    res: object, monthly: pd.DataFrame, events: pd.DataFrame, claims: pd.DataFrame, cfg: Config
+) -> list[Path]:
+    """15: rolling mean of the scaled payoff with a Newey–West band and the linear trend."""
+    roll = res.rolling  # type: ignore[attr-defined]
+    t = res.tables  # type: ignore[attr-defined]
+    w = int(roll["window_months"].iloc[0])
+    live = pd.Timestamp(cfg["dates"]["vix_new_methodology_date"])
+    fig, ax = plt.subplots(figsize=(12, 5.4))
+    ax.fill_between(
+        roll.index, roll["ci_low"], roll["ci_high"], color=COLORS["implied"], alpha=0.18, lw=0
+    )
+    ax.plot(roll.index, roll["mean"], color=COLORS["implied"], label=f"Rolling {w}-month mean")
+    full = float(monthly["payoff_scaled"].mean())
+    ax.axhline(full, color=COLORS["ink2"], ls=":", lw=1.2, label=f"Sample mean {full:.0%}")
+    tr = _get(t, "R_time", "payoff_scaled", "trend_slope_per_year")
+    yrs = np.asarray((monthly.index - monthly.index[0]).days / 365.25)
+    icpt = float(monthly["payoff_scaled"].mean() - tr["estimate"] * yrs.mean())
+    p_holm = float(claims.set_index("id").loc["R-9", "p_holm"])
+    ax.plot(
+        monthly.index,
+        icpt + tr["estimate"] * yrs,
+        color=COLORS["ink"],
+        ls="--",
+        lw=1.1,
+        label=f"Linear trend, all months ({100 * tr['estimate']:+.2f}%/yr; "
+        f"p = {tr['p_value']:.3f}, Holm-adjusted p = {p_holm:.3f})",
+    )
+    ax.axhline(0, color=COLORS["ink2"], lw=0.8)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:.0f}%"))
+    ax.set_xlim(roll.index[0], roll.index[-1])
+    headroom(ax, float(roll["ci_high"].max()), cfg["plots"]["headroom"])
+    shade_events(ax, events, cfg["plots"]["shade_events"])
+    mark_live_vix(ax, cfg)
+    ax.set_ylabel("Scaled seller payoff (% of implied variance)")
+    ax.set_xlabel("Month (end of rolling window)")
+    ax.set_title("Is the variance risk premium changing over time?", pad=42)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, fontsize=8.5)
+    _date_axis(ax)
+    _foot_wrapped(
+        fig,
+        cfg["plots"]["source_note"] + f". {SIGN_FOOT} Band: Newey–West "
+        f"{cfg['stats']['nw_lags_monthly']}-lag 95% CI of each window's mean (windows overlap, so "
+        "the band is not a test). The trend test is in research_claims.md (R-9)."
+        + (
+            f" Windows ending before {live + pd.DateOffset(months=w):%b %Y} include "
+            f"back-calculated (pre-{live:%b %Y}) VIX months."
+            if roll.index[0] < live
+            else ""
+        ),
+    )
+    return save(fig, "15_rolling_premium", cfg)
+
+
+def _years(rate: np.ndarray) -> np.ndarray:
+    """Rate per year → years between events (inf for a zero rate)."""
+    rate = np.asarray(rate, dtype=float)
+    with np.errstate(divide="ignore"):
+        return np.where(rate > 0, 1 / rate, np.inf)
+
+
+def fig_breakeven(res: object, claims: pd.DataFrame, cfg: Config) -> list[Path]:
+    """16: years between crashes needed to break even vs years between crashes observed."""
+    curve = res.breakeven  # type: ignore[attr-defined]
+    cl = claims.set_index("id")
+    panels = [
+        ("payoff_scaled", "Scaled payoff (share of implied variance)", "R-10"),
+        ("payoff_var", "Raw variance payoff (annualised variance)", "R-11"),
+    ]
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 5.6), sharey=True)
+    top = 1.0
+    for ax, (col, label, cid) in zip(axes, panels, strict=True):
+        c = curve[curve["measure"] == col].sort_values("threshold", ascending=False)
+        x = np.arange(len(c))
+        be, be_lo, be_hi = (
+            _years(c[k]) for k in ("breakeven_rate", "breakeven_rate_hi", "breakeven_rate_lo")
+        )
+        ob, ob_lo, ob_hi = (
+            _years(c[k]) for k in ("observed_rate", "observed_rate_hi", "observed_rate_lo")
+        )
+        ax.errorbar(
+            x - 0.12,
+            be,
+            yerr=[be - be_lo, be_hi - be],
+            fmt="o",
+            ms=7,
+            capsize=4,
+            color=COLORS["implied"],
+            label="Break-even: crash needed once every … years",
+        )
+        ax.errorbar(
+            x + 0.12,
+            ob,
+            yerr=[ob - ob_lo, ob_hi - ob],
+            fmt="s",
+            ms=7,
+            capsize=4,
+            color=COLORS["realised"],
+            label="Observed: one crash every … years",
+        )
+        top = max(top, float(np.nanmax(ob_hi[np.isfinite(ob_hi)])))
+        ax.set_yscale("log")
+        ticks = [
+            f"≤ {t:.3g}".replace("-", "\u2212") + (f"\n(worst: {m})" if w else "")
+            for t, w, m in zip(c["threshold"], c["is_worst"], c["worst_month"], strict=True)
+        ]
+        ax.set_xticks(x, ticks, fontsize=9)
+        ax.set_xlabel(f"Crash = month with payoff at or below … ({label.split(' (')[0].lower()})")
+        r = cl.loc[cid]
+        verdict = "supported" if r["supported"] else "not supported"
+        ax.set_title(f"{label}\n{cid} {verdict} (Holm-adjusted p = {r['p_holm']:.2g})", fontsize=11)
+        ax.grid(axis="x", visible=False)
+    axes[0].set_ylabel("Years between crashes (log scale)")
+    axes[0].yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    axes[0].set_ylim(0.3, top * 2)
+    axes[0].legend(loc="upper left", fontsize=9)
+    fig.suptitle(
+        "How often would crashes have to happen to wipe out the premium?",
+        fontweight="bold",
+        fontsize=13,
+        y=1.02,
+    )
+    _foot_wrapped(
+        fig,
+        cfg["plots"]["source_note"] + f". {SIGN_FOOT} Break-even: a share g / (g − L) of "
+        "months would have to be crashes of the mean size L for the mean payoff to be zero "
+        "(g = mean of the other months; 95% CI from the block bootstrap). Observed: crashes "
+        "seen in the sample, exact Poisson 95% CI. A blue point below the whole orange bar = "
+        "the premium covers crashes of that size even if they are as frequent as the data allow.",
+    )
+    return save(fig, "16_breakeven", cfg)
+
+
+def fig_case_studies(res: object, cfg: Config) -> list[Path]:
+    """17: the two case-study months day by day: S&P, VIX, accrued realised vs implied variance."""
+    paths = res.case_paths  # type: ignore[attr-defined]
+    t = res.tables  # type: ignore[attr-defined]
+    cases = list(paths["case"].drop_duplicates())
+    h = cfg.window
+    fig, axes = plt.subplots(
+        3, len(cases), figsize=(12.5, 8.6), sharex=True, sharey="row", squeeze=False
+    )
+    for j, case in enumerate(cases):
+        p = paths[paths["case"] == case]
+        d = p["day"].to_numpy()
+        a0, a1, a2 = axes[0, j], axes[1, j], axes[2, j]
+        a0.plot(d, 100 * (p["spx_rel"] - 1), color=COLORS["ink"])
+        a0.axhline(0, color=COLORS["ink2"], lw=0.8)
+        a1.plot(d, p["vix_close"], color=COLORS["implied"], label="VIX")
+        a1.axhline(
+            float(p.loc[p["day"] == 0, "vix_close"].iloc[0]),
+            color=COLORS["implied"],
+            ls=":",
+            lw=1.1,
+            label="VIX at t (the implied vol sold)",
+        )
+        acc = p["accrued_over_implied"]
+        a2.fill_between(d, 0, acc, where=d >= 0, color=COLORS["realised"], alpha=0.25, lw=0)
+        a2.plot(d, acc, color=COLORS["realised"], label="Realised variance accrued so far")
+        a2.axhline(
+            1,
+            color=COLORS["implied"],
+            ls="--",
+            lw=1.2,
+            label="Implied variance sold at t",
+        )
+
+        def get(stat: str, case: str = case) -> float:
+            m = (t["test"] == "R_case") & (t["sample"] == case) & (t["statistic"] == stat)
+            return float(t.loc[m, "estimate"].iloc[0])
+
+        gone = get("premium_gone_by_day")
+        if np.isfinite(gone):
+            a2.axvline(gone, color=COLORS["loss"], lw=1, ls=":")
+            a2.annotate(
+                f"premium gone\nby day {gone:.0f}",
+                (gone, 1),
+                xytext=(6, 18),
+                textcoords="offset points",
+                fontsize=8.5,
+                color=COLORS["loss"],
+                bbox={"fc": "white", "ec": "none", "alpha": 0.85, "pad": 1.5},
+            )
+        a2.annotate(
+            f"day {h}: {acc.iloc[-1]:.1f}× implied\nscaled payoff "
+            f"{get('payoff_scaled'):.1f}".replace("-", "\u2212"),
+            (d[-1], acc.iloc[-1]),
+            xytext=(-14, -16),
+            textcoords="offset points",
+            bbox={"fc": "white", "ec": "none", "alpha": 0.85, "pad": 1.5},
+            ha="right",
+            va="top",
+            fontsize=8.5,
+        )
+        for ax in (a0, a1, a2):
+            ax.axvline(0, color=COLORS["ink2"], lw=0.9)
+            ax.axvspan(0.5, h + 0.5, color=COLORS["grid"], alpha=0.35, lw=0)
+        label = pd.Period(case, "M").strftime("%B %Y")
+        a0.set_title(
+            f"{label}: VIX {get('vix_at_t'):.0f} at t, realised vol "
+            f"{get('realised_vol_fwd'):.0f}",
+            fontsize=11,
+        )
+        a2.set_xlabel("Trading days from t")
+    axes[0, 0].set_ylabel("S&P 500 vs close at t (%)")
+    axes[1, 0].set_ylabel("VIX (vol points)")
+    axes[2, 0].set_ylabel("Realised ÷ implied variance (×)")
+    axes[1, 0].legend(loc="upper left", fontsize=8.5)
+    axes[2, 0].legend(loc="upper left", fontsize=8.5)
+    for a in axes[2]:
+        a.set_ylim(0, None)
+    fig.suptitle(
+        "Case studies: how the seller's premium disappeared", fontweight="bold", fontsize=13, y=1.0
+    )
+    fig.tight_layout()
+    _foot_wrapped(
+        fig,
+        cfg["plots"]["source_note"] + f". {SIGN_FOOT} t = first trading day of the month; "
+        f"shaded = the {h}-day window. Realised variance accrued by day k = "
+        f"({cfg.annualisation} / {h})·Σ r² over days 1…k, so on day {h} it is the month's "
+        "realised variance; dividing by the implied variance at t gives 1 − scaled payoff. "
+        "Outcomes after t: a description of what happened, not a signal.",
+    )
+    return save(fig, "17_case_studies", cfg)
+
+
+def make_research_figures(
+    res: object, monthly: pd.DataFrame, events: pd.DataFrame, claims: pd.DataFrame, cfg: Config
+) -> list[Path]:
+    """Draw research figures 12–17 from a ``vrp.research.ResearchResults``."""
+    apply_style()
+    paths: list[Path] = []
+    paths += fig_rv_dynamics(res, events, cfg)
+    paths += fig_rv_by_year(res, cfg)
+    paths += fig_conditional_premium(res, cfg)
+    paths += fig_rolling_premium(res, monthly, events, claims, cfg)
+    paths += fig_breakeven(res, claims, cfg)
+    paths += fig_case_studies(res, cfg)
     return paths

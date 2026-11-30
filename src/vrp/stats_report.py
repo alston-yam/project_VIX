@@ -383,13 +383,31 @@ def _find(tables: pd.DataFrame, e: Evidence) -> pd.Series:
     return hit.iloc[0]
 
 
-def evaluate_claims(res: StatsResults) -> pd.DataFrame:
-    """Check every candidate claim against the evidence; Holm-adjust across claims."""
+def evaluate_claims(res: StatsResults, tests: list[str] | None = None) -> pd.DataFrame:
+    """Check the candidate v2 claims against the evidence; Holm-adjust across claims.
+
+    ``tests`` keeps only the claims of those tests (IDs unchanged), e.g. ["1", "2", "3", "4"]
+    for a run without the robustness test; the Holm family is then the kept claims.
+    """
     s = res.settings
     specs = claim_specs(s.n_exclude_worst, s.robustness_window, s.worst_decile, s.best_decile)
+    ids = [f"C{i}" for i in range(1, len(specs) + 1)]
+    if tests is not None:
+        keep = [i for i, c in enumerate(specs) if c.test in tests]
+        specs, ids = [specs[i] for i in keep], [ids[i] for i in keep]
+    return evaluate_specs(specs, res.tables, ids, s.alpha, 1 / (s.n_boot + 1))
+
+
+def evaluate_specs(
+    specs: list[ClaimSpec], tables: pd.DataFrame, ids: list[str], alpha: float, floor: float
+) -> pd.DataFrame:
+    """Check claims against result rows; one Holm family across ``specs``.
+
+    ``ids`` are the displayed claim IDs; ``floor`` is the resampling p-value floor.
+    """
     out = []
-    for i, c in enumerate(specs, start=1):
-        rows = [_find(res.tables, e) for e in c.evidence]
+    for cid, c in zip(ids, specs, strict=True):
+        rows = [_find(tables, e) for e in c.evidence]
         ok_dir, reasons, failed = True, [], []
         for r in rows:
             est, lo, hi, null = r["estimate"], r["ci_low"], r["ci_high"], r["null_value"]
@@ -414,7 +432,7 @@ def evaluate_claims(res: StatsResults) -> pd.DataFrame:
         )
         out.append(
             {
-                "id": f"C{i}",
+                "id": cid,
                 "test": c.test,
                 "claim": text,
                 "p_max": p,
@@ -428,7 +446,7 @@ def evaluate_claims(res: StatsResults) -> pd.DataFrame:
                         else ""
                     )
                     + f", {r['test_name']}, p = "
-                    + p_text(r["p_value"], r["test_name"], 1 / (s.n_boot + 1))
+                    + p_text(r["p_value"], r["test_name"], floor)
                     for r in rows
                 ),
                 "caveat": c.caveat,
@@ -438,16 +456,21 @@ def evaluate_claims(res: StatsResults) -> pd.DataFrame:
             }
         )
     df = pd.DataFrame(out)
-    df["p_holm"] = holm(df["p_max"].tolist(), s.alpha)
-    df["supported"] = df["ci_ok"] & (df["p_holm"] < s.alpha)
+    df["p_holm"] = holm(df["p_max"].tolist(), alpha)
+    df["supported"] = df["ci_ok"] & (df["p_holm"] < alpha)
     for i, r in df.iterrows():
         if not r["supported"] and r["ci_ok"]:
-            df.at[i, "reasons"] = f"Holm-adjusted p = {r['p_holm']:.3g} ≥ {s.alpha}"
+            df.at[i, "reasons"] = f"Holm-adjusted p = {r['p_holm']:.3g} ≥ {alpha}"
     return df
 
 
 # --------------------------------------------------------------------------- writers
-def write_claims(res: StatsResults, claims: pd.DataFrame, path: Path) -> Path:
+SAMPLE_TEXT = "432 months, January 1990 to December 2025"
+
+
+def write_claims(
+    res: StatsResults, claims: pd.DataFrame, path: Path, sample_text: str = SAMPLE_TEXT
+) -> Path:
     """Write ``pitch_claims.md``: what we can and cannot say, with the evidence."""
     s = res.settings
     floor = 1 / (s.n_boot + 1)
@@ -474,7 +497,7 @@ def write_claims(res: StatsResults, claims: pd.DataFrame, path: Path) -> Path:
         "resamples), so they allow for autocorrelation between months. "
         f"p-values shown as '≤ {floor:.1g}' are at the resampling floor.",
         "",
-        "Sample: 432 months, January 1990 to December 2025 (VIX at the close of the first "
+        f"Sample: {sample_text} (VIX at the close of the first "
         "trading day of each month vs S&P 500 realised variance over the next 21 trading "
         "days). The payoff is an idealised one-month variance swap, held to expiry, with no "
         "costs.",

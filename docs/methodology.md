@@ -1,4 +1,4 @@
-# Methodology (v1: data layer; v2: statistical tests)
+# Methodology (v1: data layer; v2: statistical tests; research section)
 
 This document explains, step by step, how raw downloads become the analysis-ready
 files in `data/processed/`. Read `docs/primer.md` first for the concepts. Every
@@ -275,3 +275,133 @@ with the reason and an honest alternative wording. All numbers in the file are g
 23. **Demeaned RV** uses ddof = 1 and ×252 (not ×252/(H−1)), fixing the primer-noted bug.
 24. **VXO** comparisons use S&P 100 implied variance against S&P 500 realised variance, so they
     test the sign of the premium, not its exact size.
+
+## 10. Research section (`research.py`, `research_report.py`)
+
+`make research` (`--stage research`) answers the research questions in
+[`research_plan.md`](research_plan.md), where the tests (R-1 … R-9, then the step 5 tests
+R-10 and R-11), their nulls and their claimed directions were fixed **before** the results
+were read.
+
+### 10.1 What is computed
+
+- **A. Realised-vol dynamics** on a new series, **calendar-month realised variance**
+  (`rv_calendar_month.csv`), in logs: AR(1) coefficient with Newey–West SE and half-life (R-1),
+  augmented Dickey–Fuller test for mean reversion (R-2), linear time trend with Newey–West SE
+  (R-3), skewness of month-to-month changes with the block bootstrap (R-4). Per-year realised
+  vol and vol-of-vol ("which years were most irregular?") are descriptive.
+- **B. Premium by conditions known at t**: mean `payoff_var` and `payoff_scaled` in fixed
+  buckets of the VIX level and of the gap VIX − past 21-day realised vol; high − low
+  differences by block bootstrap (R-5 … R-8).
+- **C. Time variation**: linear trend in `payoff_scaled` with Newey–West SE (R-9), and a
+  60-month rolling mean (chart only).
+- **D. Is it *too* pessimistic? (step 5)**
+  - *Break-even crash frequency* (R-10 scaled, R-11 raw variance). Take a crash the size of the
+    worst month, L, and let the other months earn g on average. If a share f of months were
+    such crashes the mean payoff would be (1 − f)·g + f·L, which is zero at f\* = g / (g − L).
+    We report f\* as "once every N\* years" next to the observed frequency (k crashes in 36
+    years, exact Poisson CI). The CI on f\* comes from block-bootstrapping g with L held fixed.
+    The claim's p-value is P(N ≤ k) for Poisson crashes arriving at the **lower** CI bound of
+    the break-even rate, a deliberately conservative number. A curve over fixed crash
+    thresholds (`config.yaml`) is chart-only (figure 16).
+  - *Jensen gap* (descriptive). Unconditional √E[RV] − E[√RV] as in the plan, which is an upper
+    bound because it also counts vol moving between months. Conditional version: regress log
+    forward RV on log VIX² and log past RV; with residuals e, E_t[√RV] / √E_t[RV] =
+    mean(e^{e/2}) / √mean(e^e) (Duan smearing, no normality assumed). If VIX² were a fair
+    forecast, mean(VIX)·(1 − ratio) of the spread VIX − realised vol would be convexity; we
+    also report the share of months such a fair VIX would still exceed realised vol,
+    P(e < log mean e^e).
+  - *Case studies* (descriptive): 2020-03 and 2025-04 day by day (figure 17).
+
+Outputs: `research_tables.csv`, `research_summary.md`, `research_claims.md`/`.csv`,
+`research_rv_by_year.csv`, `research_rolling_premium.csv`, `research_breakeven.csv`,
+`research_case_paths.csv`; figures 12–17.
+
+### 10.2 No look-ahead in the research section
+
+Section B conditions on `vix_close` and `rv_past21_ann_var` only, both known at the close of t
+(enforced by `require_known_at_t`), with thresholds fixed in `config.yaml` rather than sample
+quantiles, which would use the whole sample. Results are **in-sample descriptions**, not an
+out-of-sample trading rule. Sections A and C describe the past and make no forecast. In
+section D the Jensen forecast uses only `iv_ann_var` and `rv_past21_ann_var` (guarded by
+`require_known_at_t`); the break-even test and the case studies describe outcomes.
+
+### 10.3 Decisions & assumptions (research)
+
+25. **Calendar-month RV for dynamics.** The 21-day forward windows of the monthly sample overlap
+    or leave gaps between consecutive months, which would distort autocorrelations. Calendar
+    months do not overlap; their length varies (15–23 trading days), so each month's sum of
+    squared returns is annualised by its own day count.
+26. **Separate Holm family.** The research claims are corrected among themselves (11 claims
+    since step 5), not added to the 23 v2 claims, so the v2 verdicts are unchanged. A reader
+    who wants one family of all 34 claims can apply Bonferroni (raw p × 34), which is stricter
+    than Holm; the three supported research claims (R-1, R-2, R-10) still pass at that level
+    (raw p ≤ 0.0001).
+27. **Trend tests are linear.** A linear trend through spiky, persistent data is a blunt tool;
+    R-3 uses 12 Newey–West lags because log RV is persistent, and the ADF result (R-2) shows
+    the series is mean-reverting, so a trend regression is not spurious.
+28. **Bucket means use Newey–West within the bucket**, although the bucket's months are not
+    consecutive; treat those CIs as approximate. The pre-registered tests are the high − low
+    differences, which use the block bootstrap on the full series.
+29. **Exploratory look.** Bucket means by VIX tercile were looked at once before the
+    thresholds were fixed; the directions in R-5 and R-6 are the ones expected from
+    economics (see `research_plan.md`, "Changes").
+30. **Structural-break test dropped** (26 Nov 2026) for time; the pre/post-2003 comparison
+    (v2) and the linear trend (R-9) remain.
+31. **Break-even holds the crash size fixed.** L is the scenario ("a March-2020-sized loss"),
+    not an estimate, so only the ordinary-month mean g is resampled. Resampling L as well
+    would give resamples without the crash month, where the scenario is undefined.
+32. **Break-even is a reframing of the mean, plus one new question.** Because the mean payoff
+    equals (1 − f)·g + f·L, the break-even frequency exceeds the observed one exactly when the
+    mean is positive. What the test adds is the Poisson question: with only k crashes seen,
+    how likely is it that they really come as often as break-even requires? The p-value takes
+    the low end of the break-even rate's CI, so it is conservative.
+33. **Both payoff measures are claims** (R-10 scaled, R-11 raw variance), following the rule of
+    reporting both. Adding them to the research Holm family can only make R-1 … R-9 harder to
+    pass (R-4's Holm p rose from 0.056 to 0.064; no verdict changed).
+34. **Jensen: the conditional estimate is an upper estimate of convexity.** A forecast with only
+    two inputs leaves more residual variance than the market's true conditional variance, and
+    more variance means more convexity. It also assumes the residual distribution is the same
+    every month. The unconditional gap is reported because the plan named it, labelled as an
+    upper bound.
+35. **Case-study VIX percentile** ("higher than 95% of months") ranks the VIX at t against the
+    whole 1990–2025 sample, so it is a description, not something known at t.
+
+
+## 11. Headline sample: the live-VIX era (27 Nov 2026)
+
+The pitch leads with **October 2003 – December 2025** (267 months, `post_2003`). `config.yaml`
+→ `headline:` names the flag and an output suffix (`_post2003`). `make stats` and
+`make research` then also run on those months (`pipeline.run_stats_headline`,
+`run_research(headline=True)`): stats tests 1–4 (test 5 already compares the eras) and the
+whole research section. Outputs carry the suffix (for example `stats_tables_post2003.csv`,
+`pitch_claims_post2003.md`, `research_claims_post2003.md`, figures `07…17_*_post2003`); the
+1990–2025 outputs are unchanged. The deck reads the live-VIX tables only; the full-sample
+numbers appear on one backup slide ("The Longer History") for Q&A, not in the story.
+
+36. **Why 2003.** Cboe launched today's VIX on 22 Sep 2003; earlier values were
+    back-calculated and could not have been traded. Our advisor recommended leading with the
+    live era. The decision was taken after the full-sample results were known, so both are
+    kept and the change is dated in `research_plan.md`.
+37. **Pre-registered verdicts stay on 1990–2025.** The live-VIX claims are their own Holm
+    families (18 v2 claims, 11 research claims). Where the eras disagree (the break-even test
+    R-10, the raw-variance mean C2, the forecast-bias test C17, the premium trend R-9) the
+    slides say so instead of picking the more favourable sample.
+38. **Fixed thresholds and deciles carry over.** VIX and gap buckets keep their thresholds;
+    `selloff_decile` keeps its full-sample cut points (26 of the 267 live months, 9.7%, are in
+    decile 1), so "the worst 10% of S&P months" is approximate in the live era.
+39. **Sample labels.** Result rows are matched to claims on their standard labels, then
+    relabelled (`1990–2025` → `2003–2025`, `since 1990` → `since 2003`) before writing.
+41. **Slide versions of the charts (step 8).** For the figures listed under `plots.deck` in
+    `config.yaml`, `plots.save()` also writes a copy to `outputs/figures/deck/` without the
+    figure's own title and footnote and drawn at 80% size, so text is about 25% larger on the
+    slide. The deck uses these and puts the data source and sign convention in a caption under
+    each chart. The analysis figures are unchanged.
+42. **Speaker notes (step 9)** are drafted by `deck.speaker_notes()` from the result tables,
+    so they follow the data; each ends with a "Detail" line for Q&A.
+43. **Deck style** follows the earlier OAF team decks: titles in Arial (28 pt; the template's
+    display font is swapped on the master and every layout, `deck.style` in config), navy-bar
+    section headers with bullets, numbered "Exhibit N" frames around charts with the source
+    underneath, and the contents slide built on the normal layout so its title is editable.
+40. **Partial first year.** In the live-era year table, 2003's vol-of-vol uses Oct–Dec only;
+    its annual vol uses the whole year. The slide says so.
